@@ -143,6 +143,25 @@ export function notifySmsUnmatched(s: {
   return sendTelegramMessage(msg);
 }
 
+/** 전달 결과 미확인: 시간 초과를 주문 미존재나 미입금으로 오해하지 않도록 구분. */
+export function notifySmsRelayUnconfirmed(s: {
+  bank: string | null;
+  amount: number | null;
+  depositor: string | null;
+  reason?: string;
+}) {
+  return sendTelegramMessage([
+    '⚠️ <b>입금 전달 결과 확인 필요</b>',
+    '',
+    `🏦 ${tgEscape(s.bank ?? '?')} | ${s.amount ? fmtKRW(s.amount) : '?'} | ${tgEscape(s.depositor ?? '?')}`,
+    '',
+    '은행 문자는 수신됐으나 SNS구조대의 처리 응답을 확인하지 못했습니다.',
+    '미입금이나 주문 없음으로 판단하지 마세요. 관리자에서 결제·발주 상태를 확인해 주세요.',
+    '중복 발주를 피하기 위해 자동 재전송하지 않았습니다.',
+    `구분: ${tgEscape(s.reason ?? 'unknown')}`,
+  ].join('\n'));
+}
+
 /** 외부 발주 실패 (urpanel/kakao 공통 — 재시도 한계 도달 등) */
 export function notifyDispatchFailed(d: {
   orderNumber: string;

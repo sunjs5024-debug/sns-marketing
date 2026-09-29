@@ -4,12 +4,15 @@
 //     { from: "1577-1234", text: "[국민] 100,000원 입금 홍길동님 잔액 ..." }
 //     또는 form-urlencoded 도 처리
 import { z } from "zod";
+import type { H3Event } from "h3";
+import { relayBankSms } from "../../../utils/sms-relay";
 import { prisma } from "../../../utils/prisma";
 import { dispatchOrderToProviders } from "../../../utils/smm-dispatch";
 import {
   notifyChargeApproved,
   notifyOrderPaid,
   notifySmsUnmatched,
+  notifySmsRelayUnconfirmed,
   notifyDispatchOK,
   notifyDispatchFailed,
 } from "../../../utils/telegram";
@@ -110,7 +113,16 @@ function nameMatches(a: string | null | undefined, b: string | null | undefined)
   return short.length >= 3 && long.startsWith(short);
 }
 
-export default defineEventHandler(async (event) => {
+export default defineEventHandler((event) => {
+  setResponseHeader(event, 'X-SMS-Relay-Version', '2026-09-29');
+  const work = processSms(event);
+  // Nitro's Cloudflare adapter supplies this context hook. Protect processing
+  // if the phone disconnects; await the very same task for the HTTP response.
+  event.context.waitUntil?.(work.then(() => {}, () => {}));
+  return work;
+});
+
+async function processSms(event: H3Event) {
   // 인증
   const expectedToken = process.env.SMS_WEBHOOK_SECRET;
   if (!expectedToken) {
@@ -141,25 +153,14 @@ export default defineEventHandler(async (event) => {
 
   // ── 2호점(nowsns) 릴레이 ──────────────────────────────────────────────
   // 같은 입금 계좌를 2호점과 공유하므로, 여기서 받은 입금 SMS를 2호점 웹훅으로도 넘긴다.
-  // await + timeout + try/catch 로 감싸, 2호점 장애·지연이 1호점 처리에 절대 영향 없게 한다.
-  let branch2Matched = false;
-  {
-    const b2token = process.env.BRANCH2_SMS_TOKEN;
-    const b2url = process.env.BRANCH2_SMS_URL || "https://nowsns.com/api/sms";
-    if (b2token) {
-      try {
-        const b2res = await fetch(b2url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-SMS-Token": b2token },
-          body: JSON.stringify({ from: parsed.data.from ?? null, text: parsed.data.text }),
-          signal: AbortSignal.timeout(4000),
-        });
-        const b2json = (await b2res.json().catch(() => null)) as { matched?: boolean } | null;
-        if (b2json?.matched) branch2Matched = true; // 2호점이 이 입금을 매칭·처리함 → 1호점 미매칭 알림 생략
-      } catch {
-        // 2호점 릴레이 실패는 무시 — 1호점 입금 처리에 영향 없음
-      }
-    }
+  const relay = await relayBankSms(parsed.data.text, parsed.data.from, {
+    token: process.env.BRANCH2_SMS_TOKEN,
+    url: process.env.BRANCH2_SMS_URL,
+  });
+  const branch2Matched = relay.state === 'matched';
+  if (relay.state === 'unconfirmed') {
+    // No tokens, customer names, account numbers or raw bank messages in logs.
+    console.warn('[sms-relay] result unconfirmed', { reason: relay.reason, status: relay.status });
   }
 
   const { bank, amount, depositor } = parseBankSms(parsed.data.text);
@@ -302,14 +303,13 @@ export default defineEventHandler(async (event) => {
   // 매칭 안 됨 + 파싱은 됐는데 매칭 후보 없음 → 어드민 알림
   // (단, 2호점이 이 입금을 매칭·처리했으면 1호점엔 미매칭이 정상이므로 알림 생략 — 공유계좌 노이즈 방지)
   if (amount && depositor && !branch2Matched) {
-    notifySmsUnmatched({
-      bank,
-      amount,
-      depositor,
-      raw: parsed.data.text,
-    }).catch(() => {});
+    if (relay.state === 'unconfirmed') {
+      await notifySmsRelayUnconfirmed({ bank, amount, depositor, reason: relay.reason });
+    } else {
+      await notifySmsUnmatched({ bank, amount, depositor, raw: parsed.data.text });
+    }
   }
 
   // 매칭 안 됨 — SMS 만 로그됨 (관리자가 수동 처리 가능)
-  return { ok: true, matched: false, parsed: { bank, amount, depositor } };
-});
+  return { ok: true, matched: branch2Matched, relay: relay.state, parsed: { bank, amount, depositor } };
+}
