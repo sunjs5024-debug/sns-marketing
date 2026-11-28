@@ -167,6 +167,7 @@ export function notifyDispatchFailed(d: {
   orderNumber: string;
   failed: number;
   errors: string[];
+  balances?: { text: string }[];
 }) {
   const errs = d.errors.slice(0, 3).map((e) => `• ${tgEscape(e.slice(0, 100))}`).join("\n");
   const msg = [
@@ -174,6 +175,7 @@ export function notifyDispatchFailed(d: {
     "",
     `📦 주문 <code>${d.orderNumber}</code>`,
     `❌ ${d.failed}건 실패`,
+    ...(d.balances ?? []).map((b) => `💳 ${tgEscape(b.text)}`),
     "",
     "<b>에러:</b>",
     errs || "(없음)",
@@ -189,6 +191,7 @@ export function notifyDispatchOK(d: {
   dispatched: number;
   failed: number;
   skipped: number;
+  balances?: { text: string; low: boolean }[];
 }) {
   if (d.dispatched === 0) return Promise.resolve(false); // 발주 0건이면 알림 X
   const msg = [
@@ -196,8 +199,10 @@ export function notifyDispatchOK(d: {
     "",
     `📦 주문 <code>${d.orderNumber}</code>`,
     `✅ ${d.dispatched}건 발주 성공${d.failed > 0 ? ` · ❌ ${d.failed}건 실패` : ""}${d.skipped > 0 ? ` · ⏭ ${d.skipped}건 스킵` : ""}`,
+    ...(d.balances ?? []).map((b) => `💳 ${tgEscape(b.text)}`),
   ].join("\n");
-  return sendTelegramMessage(msg, { silent: true });
+  // 잔액 부족이면 무음 해제 — 충전 시점을 놓치지 않게
+  return sendTelegramMessage(msg, { silent: !d.balances?.some((b) => b.low) });
 }
 
 /** 일일 매출 요약 (cron으로 호출) */

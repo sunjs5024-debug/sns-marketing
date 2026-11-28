@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { H3Event } from "h3";
 import { relayBankSms } from "../../../utils/sms-relay";
 import { prisma } from "../../../utils/prisma";
-import { dispatchOrderToProviders } from "../../../utils/smm-dispatch";
+import { dispatchOrderToProviders, getProviderBalances } from "../../../utils/smm-dispatch";
 import {
   notifyChargeApproved,
   notifyOrderPaid,
@@ -271,22 +271,18 @@ async function processSms(event: H3Event) {
         console.error("[sms-webhook] dispatch 실패", e);
       }
 
-      // 발주 결과 알림
-      if (dispatch) {
-        if (dispatch.failed > 0) {
-          notifyDispatchFailed({
-            orderNumber: orderCandidate.orderNumber,
-            failed: dispatch.failed,
-            errors: dispatch.errors,
-          }).catch(() => {});
-        } else if (dispatch.dispatched > 0) {
-          notifyDispatchOK({
-            orderNumber: orderCandidate.orderNumber,
-            dispatched: dispatch.dispatched,
-            failed: dispatch.failed,
-            skipped: dispatch.skipped,
-          }).catch(() => {});
-        }
+      // 발주 결과 알림 (발주한 패널의 남은 잔액 포함)
+      if (dispatch && (dispatch.failed > 0 || dispatch.dispatched > 0)) {
+        const d = dispatch;
+        const orderNumber = orderCandidate.orderNumber;
+        const alert = getProviderBalances(d.providers)
+          .then((balances) =>
+            d.failed > 0
+              ? notifyDispatchFailed({ orderNumber, failed: d.failed, errors: d.errors, balances })
+              : notifyDispatchOK({ orderNumber, dispatched: d.dispatched, failed: d.failed, skipped: d.skipped, balances }),
+          )
+          .catch(() => {});
+        event.context.waitUntil?.(alert);
       }
 
       return {

@@ -5,12 +5,14 @@
 import { prisma } from "./prisma";
 import {
   addUrpanelOrder,
+  getUrpanelBalance,
   getUrpanelOrdersStatus,
   type UrpanelOrderStatus,
 } from "./urpanel";
 import {
   addKakaoOrder,
   getKakaoOrderStatus,
+  getKakaoQuota,
   mapKakaoStatus,
 } from "./kakao-order";
 
@@ -30,6 +32,7 @@ export async function dispatchOrderToProviders(orderId: string): Promise<{
   skipped: number;
   failed: number;
   errors: string[];
+  providers: Provider[];
 }> {
   const items = await prisma.orderItem.findMany({
     where: { orderId },
@@ -40,6 +43,7 @@ export async function dispatchOrderToProviders(orderId: string): Promise<{
   let skipped = 0;
   let failed = 0;
   const errors: string[] = [];
+  const attempted = new Set<Provider>();
 
   for (const item of items) {
     // 이미 발주됨
@@ -84,6 +88,7 @@ export async function dispatchOrderToProviders(orderId: string): Promise<{
     // 외부에 보낼 수량 = 옵션의 실제 작업수량(예: 좋아요 25개) × 구매 묶음수(item.quantity)
     //   item.quantity 는 "몇 개 묶음을 샀나"라서 그대로 보내면 안 됨 (옵션 수량 곱해야 함)
     const smmQuantity = (opt?.quantity ?? 1) * item.quantity;
+    attempted.add(provider);
     try {
       if (provider === "kakao") {
         // 카카오 발주 — { command, count, target }. Idempotency-Key = OrderItem id (중복발주 방지)
@@ -167,7 +172,40 @@ export async function dispatchOrderToProviders(orderId: string): Promise<{
     }
   }
 
-  return { dispatched, skipped, failed, errors };
+  return { dispatched, skipped, failed, errors, providers: [...attempted] };
+}
+
+type Provider = "urpanel" | "kakao";
+
+const LOW_URPANEL_BALANCE_USD = 20;
+const BALANCE_TIMEOUT_MS = 5_000;
+
+/** 발주 알림용 패널 잔액 — 조회 실패·지연이어도 throw 하지 않음 */
+export async function getProviderBalances(providers: Provider[]): Promise<{ text: string; low: boolean }[]> {
+  return Promise.all(
+    providers.map(async (p) => {
+      const label = p === "urpanel" ? "urpanel 잔액" : "카카오 크레딧";
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("timeout")), BALANCE_TIMEOUT_MS),
+      );
+      try {
+        if (p === "urpanel") {
+          const r = await Promise.race([getUrpanelBalance(), timeout]);
+          const n = Number(r.balance);
+          if (!Number.isFinite(n)) return { text: `${label} 조회 실패`, low: false };
+          const amount = !r.currency || r.currency === "USD" ? `$${n.toFixed(2)}` : `${n.toFixed(2)} ${r.currency}`;
+          const low = n < LOW_URPANEL_BALANCE_USD;
+          return { text: `${label} ${amount}${low ? " ⚠️ 충전 필요" : ""}`, low };
+        }
+        const q = await Promise.race([getKakaoQuota(), timeout]);
+        if (q.unlimited) return { text: `${label} 무제한`, low: false };
+        if (typeof q.balance !== "number") return { text: `${label} 조회 실패`, low: false };
+        return { text: `${label} ${q.balance.toLocaleString("ko-KR")}`, low: false };
+      } catch {
+        return { text: `${label} 조회 실패`, low: false };
+      }
+    }),
+  );
 }
 
 /**
